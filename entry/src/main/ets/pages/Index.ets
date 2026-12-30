@@ -41,8 +41,12 @@ struct Index {
   @State currentIndex: number = 0;
   @State totalPages: number = 0;
 
-  aboutToAppear() {
-    this.copy()
+  private fontsReady: Promise<void> = Promise.resolve()
+
+  aboutToAppear(): void {
+    this.fontsReady = this.copy().catch((err: Error) => {
+      console.error('Font setup failed: ' + err.message)
+    })
   }
 
   previousImage() {
@@ -81,7 +85,8 @@ struct Index {
             documentSelectOptions.selectMode = picker.DocumentSelectMode.FILE
             documentSelectOptions.fileSuffixFilters = ['ofd']
             let documentPicker = new picker.DocumentViewPicker(this.context);
-            documentPicker.select(documentSelectOptions).then((documentSelectResult: Array<string>) => {
+            documentPicker.select(documentSelectOptions).then(async (documentSelectResult: Array<string>) => {
+              await this.fontsReady
               let ret = readOFD(documentSelectResult[0])
               if (ret == 0) {
                 this.totalPages = countPages()
@@ -120,32 +125,40 @@ struct Index {
 
   }
 
-  copy() {
-    this.context.resourceManager.getRawFd("font.zip", (err, data) => {
-      let sandboxPath = this.context.filesDir
-      console.log("沙箱路径：" + sandboxPath)
-      fs.mkdtempSync(sandboxPath + "/XXXXXX")
-      let filePath = this.context.tempDir + "/font.zip"
-      console.log("压缩文件路径：" + filePath)
-      let dest = fs.openSync(filePath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE)
-      let bufsize = 4096
-      let buf = new ArrayBuffer(bufsize)
-      let off = 0, len = 0, readedLen = 0
-      /**
-       * 通过buffer将rawfile文件内容copy到沙箱路径
-       */
-      while (len = fs.readSync(data.fd, buf, { offset: data.offset + off, length: bufsize })) {
-        readedLen += len
-        fs.writeSync(dest.fd, buf, { offset: off, length: len })
-        off = off + len
-        if ((data.length - readedLen) < bufsize) {
-          bufsize = data.length - readedLen
+  private async copy(): Promise<void> {
+    const filePath: string = this.context.tempDir + "/font.zip"
+    const manager = this.context.resourceManager
+    const data = await manager.getRawFd("font.zip")
+    try {
+      const dest: fs.File = await fs.open(filePath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC)
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(256 * 1024)
+        let off: number = 0
+        while (off < data.length) {
+          const len: number = await fs.read(data.fd, buf, {
+            offset: data.offset + off,
+            length: Math.min(buf.byteLength, data.length - off)
+          })
+          if (len === 0) {
+            throw new Error("Unexpected end of font.zip")
+          }
+          let written: number = 0
+          while (written < len) {
+            const chunk: ArrayBuffer = written === 0 ? buf : buf.slice(written, len)
+            const count: number = await fs.write(dest.fd, chunk, { offset: off + written, length: len - written })
+            if (count === 0) {
+              throw new Error("Failed to write font.zip")
+            }
+            written += count
+          }
+          off += len
         }
+      } finally {
+        await fs.close(dest.fd)
       }
-      fs.close(dest.fd)
-      // 对沙箱路径下的压缩文件进行解压
-      zlib.decompressFile(filePath, sandboxPath)
-      this.context.resourceManager.closeRawFd("font.zip")
-    })
+    } finally {
+      await manager.closeRawFd("font.zip")
+    }
+    await zlib.decompressFile(filePath, this.context.filesDir)
   }
 }
